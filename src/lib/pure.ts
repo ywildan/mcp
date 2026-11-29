@@ -101,6 +101,20 @@ export function trimToBudget<T>(items: T[], sizeOf: (item: T) => number, maxByte
   return { items: out, bytes, trimmed: out.length !== items.length };
 }
 
+export type WakeAction = "message" | "wake" | "revoke";
+
+/** Payload of the Postgres NOTIFY that wakes waiters in other server processes. */
+export function parseWakePayload(payload: string): { agentId: string; action: WakeAction } | null {
+  try {
+    const v = JSON.parse(payload) as { agentId?: unknown; action?: unknown };
+    if (typeof v?.agentId !== "string" || !v.agentId) return null;
+    if (v.action !== "message" && v.action !== "wake" && v.action !== "revoke") return null;
+    return { agentId: v.agentId, action: v.action };
+  } catch {
+    return null;
+  }
+}
+
 /** Lease helper: an inbox item is claimable if pending or its lease expired. */
 export function isClaimable(item: { state: string; leaseExpiresAt: Date | null }, now = Date.now()) {
   if (item.state === "pending") return true;

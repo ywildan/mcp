@@ -14,6 +14,8 @@ export const config = {
   publicUrl: (process.env.PUBLIC_URL ?? "").replace(/\/$/, ""),
   sessionSecret: gs.__arSecret,
   waitDefaultSeconds: num("WAIT_DEFAULT_SECONDS", 0),
+  // Idle poll interval while the LISTEN/NOTIFY connection is healthy; falls back to 5s if it is down.
+  waitFallbackSeconds: num("WAIT_FALLBACK_SECONDS", 30),
   waitChunkSeconds: num("WAIT_CHUNK_SECONDS", 30),
   waitKeepaliveSeconds: num("WAIT_KEEPALIVE_SECONDS", 15),
   waitInfiniteMaxSeconds: num("WAIT_INFINITE_MAX_SECONDS", 3600),

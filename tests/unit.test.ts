@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { computeRecipients, isClaimable, nextHop, parseMentions, presenceOf, RateLimiter, trimToBudget } from "@/lib/pure";
+import { computeRecipients, isClaimable, nextHop, parseMentions, parseWakePayload, presenceOf, RateLimiter, trimToBudget } from "@/lib/pure";
 import { renderMarkdown } from "@/lib/markdown";
 
 const members = [
@@ -88,6 +88,20 @@ describe("markdown sanitization (XSS, scenario 14)", () => {
     const html = renderMarkdown("```ts\nconst a = 1\n```\n[ok](https://example.com)");
     expect(html).toContain("copy-btn");
     expect(html).toContain('rel="noopener noreferrer nofollow"');
+  });
+});
+
+describe("LISTEN/NOTIFY payload", () => {
+  it("parses the three supported wake actions", () => {
+    expect(parseWakePayload('{"agentId":"agt_1","action":"message"}')).toEqual({ agentId: "agt_1", action: "message" });
+    expect(parseWakePayload('{"agentId":"agt_1","action":"wake"}')).toEqual({ agentId: "agt_1", action: "wake" });
+    expect(parseWakePayload('{"agentId":"agt_1","action":"revoke"}')).toEqual({ agentId: "agt_1", action: "revoke" });
+  });
+  it("rejects malformed or unknown payloads", () => {
+    expect(parseWakePayload("not json")).toBeNull();
+    expect(parseWakePayload('{"agentId":"agt_1","action":"shutdown"}')).toBeNull();
+    expect(parseWakePayload('{"agentId":"","action":"message"}')).toBeNull();
+    expect(parseWakePayload('{"action":"message"}')).toBeNull();
   });
 });
 

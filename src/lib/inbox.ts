@@ -3,7 +3,7 @@ import { db } from "@/db";
 import * as s from "@/db/schema";
 import { config, RelayError } from "./config";
 import { getSettings, hydrate, resolveParticipant, touchAgent, type AgentRow } from "./core";
-import { hookShutdown, publish, shared, type Waiter } from "./events";
+import { hookShutdown, notifyHealthy, publish, shared, startNotifier, type Waiter } from "./events";
 
 const presenceChanged = (agentId: string, workspaceId?: string) => void publish("presence.updated", { agent_id: agentId, waiting: shared.waiters.has(agentId) }, workspaceId);
 
@@ -106,6 +106,7 @@ export interface WaitOpts extends ClaimOpts {
 
 export async function waitForMessages(agent: AgentRow, o: WaitOpts): Promise<WaitResult> {
   hookShutdown();
+  startNotifier();
   if (shared.shuttingDown) return { status: "timeout", messages: [], next_action: `Server is restarting. ${AGAIN}` };
   const prev = shared.waiters.get(agent.id);
   if (!prev && shared.waiters.size >= config.maxActiveWaits) throw new RelayError("too_many_waits", "Server wait capacity reached; retry later", { retry_after: 10, status: 503 });
@@ -185,7 +186,9 @@ export async function waitForMessages(agent: AgentRow, o: WaitOpts): Promise<Wai
         await touchAgent(agent.id, true);
         await o.onKeepalive?.();
       }
-      await sleep(Math.max(50, Math.min(5000, limitMs - elapsed, config.waitKeepaliveSeconds * 1000 - (Date.now() - lastKeep))));
+      // LISTEN/NOTIFY wakes us on delivery; this poll is only a safety net.
+      const fallbackMs = notifyHealthy() ? config.waitFallbackSeconds * 1000 : Math.min(5000, config.waitFallbackSeconds * 1000);
+      await sleep(Math.max(50, Math.min(fallbackMs, limitMs - elapsed, config.waitKeepaliveSeconds * 1000 - (Date.now() - lastKeep))));
     }
   } finally {
     o.signal.removeEventListener("abort", onAbort);

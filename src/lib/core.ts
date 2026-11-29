@@ -4,7 +4,7 @@ import { db } from "@/db";
 import * as s from "@/db/schema";
 import { config, newId, randomToken, RelayError, sha256, log } from "./config";
 import { computeRecipients, nextHop, parseMentions, presenceOf, trimToBudget, type NotifyMode } from "./pure";
-import { hasWaiter, interruptWaiter, notifyAgent, publish } from "./events";
+import { hasWaiter, interruptWaiterCluster, notifyAgentCluster, notifyHealthy, publish } from "./events";
 
 export type Actor = { kind: "agent" | "user"; id: string; name: string };
 export type Sender = { kind: "agent" | "user" | "system"; id: string; name: string };
@@ -310,7 +310,7 @@ export async function deleteAgent(actor: Actor, id: string, workspaceId: string 
   await requireWorkspaceAgent(workspaceId, id);
   await db.update(s.agentTokens).set({ revokedAt: new Date() }).where(and(eq(s.agentTokens.agentId, id), isNull(s.agentTokens.revokedAt)));
   await db.update(s.agents).set({ state: "disabled" }).where(eq(s.agents.id, id));
-  interruptWaiter(id, "revoked");
+  interruptWaiterCluster(id, "revoked");
   await audit(actor, "agent.disable", id, {}, workspaceId);
   await publish("agent.updated", { agent_id: id }, workspaceId);
 }
@@ -320,7 +320,7 @@ export async function setAgentState(actor: Actor, id: string, state: "active" | 
   if (a.state === "disabled") throw new RelayError("conflict", "Agent is disabled", { status: 409 });
   await db.update(s.agents).set({ state }).where(eq(s.agents.id, id));
   await audit(actor, state === "paused" ? "agent.pause" : "agent.resume", id, {}, workspaceId);
-  notifyAgent(id);
+  notifyAgentCluster(id);
   await publish("presence.updated", { agent_id: id }, workspaceId);
   return getAgentView(id, workspaceId);
 }
@@ -332,7 +332,7 @@ export async function rotateToken(actor: Actor, agentId: string, tokenId?: strin
     .update(s.agentTokens)
     .set({ revokedAt: new Date() })
     .where(and(eq(s.agentTokens.agentId, agentId), isNull(s.agentTokens.revokedAt), tokenId ? eq(s.agentTokens.id, tokenId) : undefined));
-  interruptWaiter(agentId, "revoked");
+  interruptWaiterCluster(agentId, "revoked");
   const tok = await issueToken(agentId);
   await audit(actor, tokenId ? "token.rotate" : "token.create", agentId, { token_id: tok.id }, wsId);
   await publish("agent.updated", { agent_id: agentId }, wsId);
@@ -357,7 +357,7 @@ export async function revokeToken(actor: Actor, agentId: string, tokenId: string
     .where(and(eq(s.agentTokens.id, tokenId), eq(s.agentTokens.agentId, agentId), isNull(s.agentTokens.revokedAt)))
     .returning();
   if (!r.length) throw new RelayError("not_found", "Active token not found");
-  interruptWaiter(agentId, "revoked");
+  interruptWaiterCluster(agentId, "revoked");
   await audit(actor, "token.revoke", agentId, { token_id: tokenId }, wsId);
   await publish("agent.updated", { agent_id: agentId }, wsId);
 }
@@ -963,7 +963,7 @@ export async function sendMessage(sender: Sender, p: SendParams, workspaceId?: s
   if (!result.deduplicated) {
     const [view] = await hydrate([result.row]);
     await publish("message.created", { room_id: rid, message: view }, wsId ?? undefined);
-    for (const a of result.recipients) notifyAgent(a);
+    for (const a of result.recipients) notifyAgentCluster(a);
     if (result.tripped) await publish("room.paused", { room_id: rid, reason: "loop_guard" }, wsId ?? undefined);
     if (result.resumed) await publish("room.resumed", { room_id: rid }, wsId ?? undefined);
     if (result.tripped || result.resumed) await publish("message.created", { room_id: rid, refresh: true }, wsId ?? undefined);
@@ -1374,7 +1374,7 @@ export async function requeueDead(actor: Actor, id: string) {
   await requireWorkspaceInboxItem(wsId, id);
   const r = await db.update(s.inboxItems).set({ state: "pending", deliveryCount: 0, leaseExpiresAt: null }).where(and(eq(s.inboxItems.id, id), eq(s.inboxItems.state, "dead"))).returning();
   if (!r.length) throw new RelayError("not_found", "Dead-letter item not found");
-  notifyAgent(r[0].agentId);
+  notifyAgentCluster(r[0].agentId);
   await audit(actor, "inbox.requeue", id, {}, wsId);
 }
 export async function discardDead(actor: Actor, id: string) {
@@ -1400,6 +1400,8 @@ export async function metricsText() {
     ...q.map((r) => `agentrelay_inbox_items{state="${r.state}"} ${r.n}`),
     "# TYPE agentrelay_active_waits gauge",
     `agentrelay_active_waits ${activeWaits()}`,
+    "# TYPE agentrelay_notify_listening gauge",
+    `agentrelay_notify_listening ${notifyHealthy() ? 1 : 0}`,
     "# TYPE agentrelay_tool_errors_1h gauge",
     `agentrelay_tool_errors_1h ${err[0].n}`,
     "# TYPE agentrelay_delivery_latency_ms_avg_1h gauge",

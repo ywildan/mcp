@@ -6,7 +6,7 @@ import { users } from "@/db/schema";
 import * as core from "@/lib/core";
 import { RelayError, log } from "@/lib/config";
 import { checkLoginRate, createSession, destroySession, getSessionUser, requireUser, sessionCookie, verifyPassword, type SessionUser } from "@/lib/auth";
-import { interruptWaiter } from "@/lib/events";
+import { interruptWaiterCluster } from "@/lib/events";
 import { consumeSignupCode, requestSignupCode, resendSignupCode } from "@/lib/signup";
 
 interface Ctx {
@@ -158,7 +158,7 @@ add("POST", "agents/:id/pause", "admin", async ({ p, su }) => ({ agent: await co
 add("POST", "agents/:id/resume", "admin", async ({ p, su }) => ({ agent: await core.setAgentState(su.actor, p.id, "active", su.workspaceId) }));
 add("POST", "agents/:id/wake", "user", async ({ p, su }) => {
   await core.requireWorkspaceAgent(su.workspaceId, p.id);
-  const woke = interruptWaiter(p.id, "wake");
+  const woke = interruptWaiterCluster(p.id, "wake");
   await core.audit(su.actor, "agent.wake", p.id, { had_wait: woke }, su.workspaceId);
   return { interrupted: woke };
 });

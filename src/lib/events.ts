@@ -1,9 +1,12 @@
 import { EventEmitter } from "node:events";
+import { Client } from "pg";
 import { lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { events } from "@/db/schema";
 import { log } from "./config";
-import { RateLimiter } from "./pure";
+import { parseWakePayload, RateLimiter, type WakeAction } from "./pure";
+
+const NOTIFY_CHANNEL = "agentrelay_wake";
 
 export interface Waiter {
   agentId: string;
@@ -23,6 +26,11 @@ interface Shared {
   shuttingDown: boolean;
   shutdownHooked: boolean;
   lastPrune: number;
+  notifyStarted: boolean;
+  notifyHealthy: boolean;
+  notifyClient: Client | null;
+  notifyRetry: ReturnType<typeof setTimeout> | null;
+  notifyAttempts: number;
 }
 const g = globalThis as typeof globalThis & { __agentRelay?: Shared };
 export const shared: Shared = (g.__agentRelay ??= {
@@ -37,6 +45,11 @@ export const shared: Shared = (g.__agentRelay ??= {
   shuttingDown: false,
   shutdownHooked: false,
   lastPrune: 0,
+  notifyStarted: false,
+  notifyHealthy: false,
+  notifyClient: null,
+  notifyRetry: null,
+  notifyAttempts: 0,
 });
 
 /**
@@ -70,6 +83,83 @@ export function interruptWaiter(agentId: string, reason: string): boolean {
 
 export const hasWaiter = (agentId: string) => shared.waiters.has(agentId);
 export const activeWaits = () => shared.waiters.size;
+export const notifyHealthy = () => shared.notifyHealthy;
+
+/**
+ * Wake every process that may be waiting for this agent. The local waiter is woken directly; the
+ * Postgres NOTIFY reaches waiters held by other server instances (and costs nothing when alone).
+ */
+export function notifyAgentCluster(agentId: string) {
+  notifyAgent(agentId);
+  void pgNotify(agentId, "message");
+}
+
+/** Cross-process interrupt for wake/revoke; returns whether a local waiter was interrupted. */
+export function interruptWaiterCluster(agentId: string, reason: "wake" | "revoked"): boolean {
+  const local = interruptWaiter(agentId, reason);
+  void pgNotify(agentId, reason === "wake" ? "wake" : "revoke");
+  return local;
+}
+
+async function pgNotify(agentId: string, action: WakeAction) {
+  try {
+    await db.execute(sql`select pg_notify(${NOTIFY_CHANNEL}, ${JSON.stringify({ agentId, action })})`);
+  } catch (e) {
+    log("warn", "notify_publish_failed", { err: String(e) });
+  }
+}
+
+/** Start the dedicated LISTEN connection (one per process, shared across route bundles). */
+export function startNotifier() {
+  if (shared.notifyStarted || !process.env.DATABASE_URL) return;
+  shared.notifyStarted = true;
+  connectNotifier();
+}
+
+function scheduleNotifierReconnect() {
+  if (shared.notifyRetry || shared.shuttingDown) return;
+  const delay = Math.min(30_000, 1000 * 2 ** Math.min(shared.notifyAttempts++, 5));
+  shared.notifyRetry = setTimeout(() => {
+    shared.notifyRetry = null;
+    connectNotifier();
+  }, delay);
+  shared.notifyRetry.unref?.();
+}
+
+function connectNotifier() {
+  if (shared.shuttingDown) return;
+  const client = new Client({ connectionString: process.env.DATABASE_URL });
+  shared.notifyClient = client;
+  client.on("notification", (msg) => {
+    const wake = parseWakePayload(msg.payload ?? "");
+    if (!wake) return;
+    if (wake.action === "message") notifyAgent(wake.agentId);
+    else interruptWaiter(wake.agentId, wake.action === "wake" ? "wake" : "revoked");
+  });
+  client.on("error", (e) => {
+    shared.notifyHealthy = false;
+    log("warn", "notify_error", { err: String(e) });
+  });
+  client.on("end", () => {
+    shared.notifyHealthy = false;
+    if (shared.notifyClient === client) shared.notifyClient = null;
+    scheduleNotifierReconnect();
+  });
+  client
+    .connect()
+    .then(() => client.query(`LISTEN ${NOTIFY_CHANNEL}`))
+    .then(() => {
+      shared.notifyHealthy = true;
+      shared.notifyAttempts = 0;
+      log("info", "notify_listening", { channel: NOTIFY_CHANNEL });
+    })
+    .catch((e) => {
+      shared.notifyHealthy = false;
+      log("warn", "notify_connect_failed", { err: String(e) });
+      scheduleNotifierReconnect();
+      client.end().catch(() => {});
+    });
+}
 
 /** Graceful shutdown (FR-22f): finish every active wait with `timeout` + "call again". */
 export function hookShutdown() {
@@ -78,6 +168,7 @@ export function hookShutdown() {
   const handler = () => {
     shared.shuttingDown = true;
     for (const w of shared.waiters.values()) w.interrupt("shutdown");
+    shared.notifyClient?.end().catch(() => {});
     setTimeout(() => process.exit(0), 500).unref();
   };
   process.once("SIGTERM", handler);
