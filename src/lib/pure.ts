@@ -88,6 +88,19 @@ export class RateLimiter {
   }
 }
 
+/**
+ * Keep a response under a byte budget by dropping messages from one end. `keep: "last"` preserves the
+ * newest messages (used for before_seq/default reads); `keep: "first"` preserves the oldest (after_seq).
+ * Always keeps at least one item so a single oversized message still gets delivered.
+ */
+export function trimToBudget<T>(items: T[], sizeOf: (item: T) => number, maxBytes: number, keep: "first" | "last" = "last") {
+  let bytes = items.reduce((n, item) => n + sizeOf(item), 0);
+  if (bytes <= maxBytes || items.length <= 1) return { items, bytes, trimmed: false };
+  const out = items.slice();
+  while (out.length > 1 && bytes > maxBytes) bytes -= sizeOf(keep === "last" ? out.shift()! : out.pop()!);
+  return { items: out, bytes, trimmed: out.length !== items.length };
+}
+
 /** Lease helper: an inbox item is claimable if pending or its lease expired. */
 export function isClaimable(item: { state: string; leaseExpiresAt: Date | null }, now = Date.now()) {
   if (item.state === "pending") return true;

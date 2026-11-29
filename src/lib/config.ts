@@ -29,6 +29,9 @@ export const config = {
   maxArtifactBytes: num("MAX_ARTIFACT_BYTES", 10 * 1024 * 1024),
   maxContentBytes: 32 * 1024,
   maxMetadataBytes: 16 * 1024,
+  // Upper bound for one read_messages payload (all returned messages, serialized). Larger pages are
+  // trimmed to the newest (or oldest, for after_seq reads) messages and reported with has_more=true.
+  maxReadBytes: num("MAX_READ_BYTES", 256 * 1024),
   logLevel: process.env.LOG_LEVEL ?? "info",
   // Resend transactional email (email signup verification). Required — no default; the signup flow reports a
   // clear error if it is missing rather than silently dropping codes.

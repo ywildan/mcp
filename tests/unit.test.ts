@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { computeRecipients, isClaimable, nextHop, parseMentions, presenceOf, RateLimiter } from "@/lib/pure";
+import { computeRecipients, isClaimable, nextHop, parseMentions, presenceOf, RateLimiter, trimToBudget } from "@/lib/pure";
 import { renderMarkdown } from "@/lib/markdown";
 
 const members = [
@@ -88,5 +88,30 @@ describe("markdown sanitization (XSS, scenario 14)", () => {
     const html = renderMarkdown("```ts\nconst a = 1\n```\n[ok](https://example.com)");
     expect(html).toContain("copy-btn");
     expect(html).toContain('rel="noopener noreferrer nofollow"');
+  });
+});
+
+describe("read_messages byte budget", () => {
+  const size = (s: string) => s.length;
+  it("keeps the newest messages for default/before_seq reads", () => {
+    const r = trimToBudget(["aa", "bb", "cc", "dd"], size, 4, "last");
+    expect(r.items).toEqual(["cc", "dd"]);
+    expect(r.bytes).toBe(4);
+    expect(r.trimmed).toBe(true);
+  });
+  it("keeps the oldest messages for after_seq reads", () => {
+    const r = trimToBudget(["aa", "bb", "cc", "dd"], size, 4, "first");
+    expect(r.items).toEqual(["aa", "bb"]);
+    expect(r.trimmed).toBe(true);
+  });
+  it("leaves a page that fits untouched", () => {
+    const r = trimToBudget(["aa", "bb"], size, 10, "last");
+    expect(r.items).toEqual(["aa", "bb"]);
+    expect(r.trimmed).toBe(false);
+  });
+  it("always returns at least one message even if it alone exceeds the budget", () => {
+    const r = trimToBudget(["aaaa", "bbbb"], size, 1, "last");
+    expect(r.items).toEqual(["bbbb"]);
+    expect(r.trimmed).toBe(true);
   });
 });

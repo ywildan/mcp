@@ -3,7 +3,7 @@ import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import * as s from "@/db/schema";
 import { config, newId, randomToken, RelayError, sha256, log } from "./config";
-import { computeRecipients, nextHop, parseMentions, presenceOf, type NotifyMode } from "./pure";
+import { computeRecipients, nextHop, parseMentions, presenceOf, trimToBudget, type NotifyMode } from "./pure";
 import { hasWaiter, interruptWaiter, notifyAgent, publish } from "./events";
 
 export type Actor = { kind: "agent" | "user"; id: string; name: string };
@@ -777,6 +777,14 @@ export interface SendParams {
 }
 const MSG_TYPES = ["chat", "task", "result", "status", "system", "human_request"];
 
+/** True when an insert lost the race for (sender_id, client_message_id): the caller can re-read the winner. */
+function isClientMessageDuplicate(e: unknown) {
+  const err = e as { code?: string; constraint?: string; message?: string; cause?: { code?: string; constraint?: string; message?: string } };
+  const code = err?.code ?? err?.cause?.code;
+  const message = `${err?.message ?? ""} ${err?.cause?.message ?? ""}`;
+  return code === "23505" && (err?.constraint === "messages_client_id_uq" || message.includes("messages_client_id_uq"));
+}
+
 export async function sendMessage(sender: Sender, p: SendParams, workspaceId?: string) {
   await ensureWorkspace();
   // Workspace of the sender: explicit (system/loop-guard messages), the user's workspace, or the agent's.
@@ -809,7 +817,8 @@ export async function sendMessage(sender: Sender, p: SendParams, workspaceId?: s
   }
   const st = await getSettings(wsId ?? WS_ID);
 
-  const result = await db.transaction(async (tx) => {
+  const runTx = () =>
+    db.transaction(async (tx) => {
     const [room] = await tx.select().from(s.rooms).where(eq(s.rooms.id, rid)).for("update");
     if (!room) throw new RelayError("not_found", "Room not found");
     if (room.state === "archived") throw new RelayError("conflict", "Room is archived", { status: 409 });
@@ -817,10 +826,12 @@ export async function sendMessage(sender: Sender, p: SendParams, workspaceId?: s
       throw new RelayError("room_paused", `Room is paused (${room.pauseReason || "operator"}). Wait for a human to resume it.`);
 
     if (p.clientMessageId && sender.kind !== "system") {
+      // No time window: the unique index on (sender_id, client_message_id) is permanent, so an older
+      // message with the same id must dedupe instead of failing the insert.
       const [ex] = await tx
         .select()
         .from(s.messages)
-        .where(and(eq(s.messages.senderId, sender.id), eq(s.messages.clientMessageId, p.clientMessageId), sql`${s.messages.createdAt} > now() - interval '24 hours'`));
+        .where(and(eq(s.messages.senderId, sender.id), eq(s.messages.clientMessageId, p.clientMessageId)));
       if (ex) return { row: ex, deduplicated: true, recipients: [] as string[], tripped: false, warn: false, warnings: [] as string[], hop: room.hopCount, hopLimit: room.hopLimit, resumed: false };
     }
     if (sender.kind === "agent" && !p.skipGuards) {
@@ -936,6 +947,19 @@ export async function sendMessage(sender: Sender, p: SendParams, workspaceId?: s
     return { row, deduplicated: false, recipients, tripped, warn, warnings, hop: hopCount, hopLimit: room.hopLimit, resumed };
   });
 
+  let result: Awaited<ReturnType<typeof runTx>>;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      result = await runTx();
+      break;
+    } catch (e) {
+      // A concurrent request committed the same client_message_id first; re-run once so the pre-check
+      // above returns the winner instead of surfacing a 500.
+      if (attempt === 0 && p.clientMessageId && sender.kind !== "system" && isClientMessageDuplicate(e)) continue;
+      throw e;
+    }
+  }
+
   if (!result.deduplicated) {
     const [view] = await hydrate([result.row]);
     await publish("message.created", { room_id: rid, message: view }, wsId ?? undefined);
@@ -972,7 +996,17 @@ export async function readMessages(roomId: string, o: { beforeSeq?: number; afte
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
   if (!asc_) page.reverse();
-  return { messages: await hydrate(page), next_cursor: hasMore ? (asc_ ? page[page.length - 1].seq : page[0].seq) : null, has_more: hasMore };
+  const hydrated = await hydrate(page);
+  // Keep one SSE event small enough for modest clients/tunnels: drop the far end of the window and
+  // let the cursor fetch it on the next call instead of returning megabytes in one response.
+  const budget = trimToBudget(hydrated, (m) => Buffer.byteLength(JSON.stringify(m)), config.maxReadBytes, asc_ ? "first" : "last");
+  const more = hasMore || budget.trimmed;
+  return {
+    messages: budget.items,
+    next_cursor: more ? (asc_ ? budget.items[budget.items.length - 1].seq : budget.items[0].seq) : null,
+    has_more: more,
+    ...(budget.trimmed ? { truncated: true } : {}),
+  };
 }
 
 export async function searchMessages(actor: Actor, q: string, o: { roomId?: string; from?: string; limit?: number } = {}) {
