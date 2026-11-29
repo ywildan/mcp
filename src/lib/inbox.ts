@@ -116,7 +116,11 @@ export async function waitForMessages(agent: AgentRow, o: WaitOpts): Promise<Wai
     agentId: agent.id,
     startedAt: Date.now(),
     interrupted: null,
-    wake: () => sleepDone?.(),
+    pendingWake: false,
+    wake: () => {
+      w.pendingWake = true;
+      sleepDone?.();
+    },
     interrupt: (reason) => {
       if (!w.interrupted) w.interrupted = reason;
       sleepDone?.();
@@ -153,6 +157,7 @@ export async function waitForMessages(agent: AgentRow, o: WaitOpts): Promise<Wai
   try {
     await touchAgent(agent.id, true);
     for (;;) {
+      w.pendingWake = false;
       if (w.interrupted) return interruptedResult();
       if (o.signal.aborted) return { status: "interrupted", messages: [], next_action: "cancelled", cancelled: true };
       const [cur] = await db.select().from(s.agents).where(eq(s.agents.id, agent.id));
@@ -185,6 +190,11 @@ export async function waitForMessages(agent: AgentRow, o: WaitOpts): Promise<Wai
         lastKeep = Date.now();
         await touchAgent(agent.id, true);
         await o.onKeepalive?.();
+      }
+      // A wake that landed while we were claiming must re-check before sleeping.
+      if (w.pendingWake) {
+        w.pendingWake = false;
+        continue;
       }
       // LISTEN/NOTIFY wakes us on delivery; this poll is only a safety net.
       const fallbackMs = notifyHealthy() ? config.waitFallbackSeconds * 1000 : Math.min(5000, config.waitFallbackSeconds * 1000);

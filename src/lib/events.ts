@@ -12,6 +12,8 @@ export interface Waiter {
   agentId: string;
   startedAt: number;
   interrupted: string | null;
+  /** Set when a wake arrives while the loop is between sleeps, so it is not lost. */
+  pendingWake: boolean;
   wake: () => void;
   interrupt: (reason: string) => void;
 }
